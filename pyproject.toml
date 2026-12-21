@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "echocem"
+version = "0.1.0"
+description = "Segmentation pipelines (SAM3, SegFormer-B5, MiT-B2, YOLO-Seg) and ensembling for ENS Data Challenge 2026 - EchoCem / SLB."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "albumentations>=1.4",
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "opencv-python>=4.9",
+    "pandas>=2.1",
+    "pillow>=10.0",
+    "pycocotools>=2.0.7",
+    "pyyaml>=6.0",
+    "scikit-learn>=1.4",
+    "torch>=2.2",
+    "torchvision>=0.17",
+    "tqdm>=4.66",
+    "transformers>=4.40",
+]
+
+[project.optional-dependencies]
+yolo = [
+    "ultralytics>=8.3",
+]
+sam3 = [
+    "fvcore>=0.1.5",
+    "hydra-core>=1.3",
+    "iopath>=0.1.10",
+    "omegaconf>=2.3",
+    "submitit>=1.5",
+]
+viz = [
+    "shapely>=2.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+all = [
+    "echocem[yolo,sam3,viz,dev]",
+]
+
+[project.scripts]
+echocem-prepare-coco = "echocem.data.prepare_coco:main"
+echocem-coco-to-yolo = "echocem.data.coco_to_yolo:main"
+echocem-split-npy = "echocem.data.split_npy:main"
+echocem-train-segformer-b5 = "echocem.models.segformer_b5:main_train"
+echocem-predict-segformer-b5 = "echocem.models.segformer_b5:main_predict"
+echocem-train-mit-b2 = "echocem.models.mit_b2:main_train"
+echocem-eval-mit-b2 = "echocem.models.mit_b2:main_eval"
+echocem-predict-mit-b2 = "echocem.models.mit_b2:main_predict"
+echocem-train-yolo = "echocem.models.yolo_seg:main_train"
+echocem-eval-yolo = "echocem.models.yolo_seg:main_eval"
+echocem-predict-yolo = "echocem.models.yolo_seg:main_predict"
+echocem-train-sam3 = "echocem.models.sam3.train:main"
+echocem-eval-sam3 = "echocem.models.sam3.evaluate:main"
+echocem-predict-sam3 = "echocem.models.sam3.predict:main"
+echocem-ensemble-csv = "echocem.ensemble.vote:main"
+echocem-compare-csv = "echocem.data.submission:main_compare"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

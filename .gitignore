@@ -1,0 +1,66 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.whl
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Testing & linters
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Local datasets & generated data artifacts (too large for Git)
+/data/
+/npy_split/
+/yolo_dataset/
+/images_test/
+/images_to_verify/
+/viz_predictions/
+/images_preds_seg_test/
+/exp_resize/
+/visuals/
+
+# Training outputs, checkpoints, and weights
+/runs/
+/sam3_logs/
+/EXPERIMENT/
+/checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.ckpt
+
+# Generated arrays, archives, and competition submissions
+*.npy
+*.npz
+*.zip
+*.tar.gz
+submission*.csv
+annotations.json
+miou_log.csv

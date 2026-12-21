@@ -1,0 +1,528 @@
+# @package _global_
+#
+# ============================================================================
+#  ENS #153 - EchoCem (SLB)  -  Config SAM3 optimisee mIoU
+# ============================================================================
+#  Resume des changements vs ta config precedente (cherche le tag [CHG]) :
+#
+#  1. [CHG-RESIZE]   square:true (STRETCH x6.3 vertical / x3.7 horizontal qui
+#                    detruit le TIE fin 1-2px) -> RandomResizeAPI(square:false)
+#                    qui PRESERVE le ratio, puis PadToSizeAPI pour completer en
+#                    carre. Plus aucune distorsion anisotrope. Levier #1.
+#
+#  2. [CHG-AUG]      Ta config n'avait AUCUNE augmentation. Ajout de :
+#                       - RandomVerticalFlip (CUSTOM, vflip_api.py) = flip de
+#                         l'axe profondeur. Seul flip valide ; coherent sur
+#                         image + segment + semantic_target.
+#                       - ColorJitter (brightness/contrast) = variation de gain
+#                         de l'outil ultrasonique. saturation/hue=0 (grayscale).
+#                    PAS de RandomHorizontalFlip (inverserait l'ordre d'arrivee
+#                    Casing<->TIE). RandomAffine RETIRE : il ne propage pas
+#                    semantic_target -> risque de desync en seg semantique.
+#
+#  3. [CHG-LOSS]     focal_alpha 0.6 -> 0.65 cote semantic (un peu plus de poids
+#                    aux pixels positifs rares, surtout le TIE). Dice garde haut
+#                    (30) pour le rappel. Voir note presence_loss plus bas pour
+#                    le levier "IoU=1 si patch vide".
+#
+#  /!\ IMPORTANT : j'ai aussi change la geometrie cote VAL (meme resize+pad que
+#  le train). Ton shared_core.py / pipeline de soumission DOIT inverser cette
+#  nouvelle geometrie : retirer le padding PUIS resize NEAREST vers 160x272.
+#  Si tu gardes l'ancienne inversion (stretch), eval et submission seront
+#  desalignes. Voir mon message pour la fonction d'inversion correcte.
+# ============================================================================
+#
+#  [FIX-NAN] Patch suite au crash "Loss is nan" a l'epoch 16/1320 (2026-06-30).
+#  Changements appliques dans CE fichier (voir tags [FIX-NAN] ci-dessous) :
+#    - optim.amp.amp_dtype: float16 -> bfloat16
+#      Le float16 a une plage dynamique etroite (~65504 max) et peut overflow
+#      silencieusement DANS LE FORWARD, avant meme que le GradScaler ait une
+#      chance d'intervenir. C'est coherent avec le traceback observe (NaN
+#      remonte depuis le calcul de loss, pas depuis le backward/scaler).
+#      Le bfloat16 a la meme plage dynamique que le float32 -> elimine cette
+#      classe de NaN, au prix d'un leger gain de precision en moins
+#      (negligeable pour ce use-case).
+#    - optim.gradient_clip.max_norm: 0.3 -> 0.1
+#      Resserre le clipping pour amortir les pics de gradient visibles dans
+#      les logs juste avant le crash (train_all_loss oscillant 37 <-> 69
+#      d'un batch a l'autre alors que la moyenne glissante est ~41-42).
+#
+#  /!\ A VERIFIER HORS DE CE FICHIER (cause potentielle non corrigible en yaml) :
+#    1. vflip_api.py : RandomVerticalFlip doit flipper image + segment +
+#       semantic_target ensemble. Si semantic_target n'est pas synchronise,
+#       ca peut produire des masques desalignes -> Dice loss qui explose.
+#    2. loss_fns.py (SemanticSegCriterion) : verifier qu'il y a un epsilon de
+#       stabilisation dans le calcul du Dice (evite un 0/0 sur les patches
+#       sans Casing ni TIE, frequents avec PadToSizeAPI).
+#    Si le NaN revient malgre bfloat16, focal_alpha=0.65 + focal_gamma=2.0 sur
+#    des logits tres confiants (epoch tardive) est le suspect suivant
+#    (risque de log(0) si le focal loss n'a pas de clipping numerique interne).
+# ============================================================================
+
+defaults:
+  - _self_
+
+
+# ============================================================================
+# Launcher Configuration (MUST BE FIRST)
+# ============================================================================
+launcher:
+  num_nodes: 1
+  gpus_per_node: 1
+  experiment_log_dir: EXPERIMENT
+  multiprocessing_context: forkserver
+
+# ============================================================================
+# Paths Configuration
+# ============================================================================
+paths:
+  roboflow_vl_100_root: /content/sam3/coco_dataset
+  experiment_log_dir: ${launcher.experiment_log_dir}
+  bpe_path: null
+
+# ============================================================================
+# Roboflow Dataset Configuration
+# ============================================================================
+roboflow_train:
+  num_images: null
+  supercategory: "cityscapes"
+
+  train_transforms:
+    - _target_: sam3.train.transforms.basic_for_api.ComposeAPI
+      transforms:
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterCrowds
+        - _target_: sam3.train.transforms.point_sampling.RandomizeInputBbox
+          box_noise_std: 0.1
+          box_noise_max: 20
+        # DecodeRle DOIT rester avant toute transform geometrique (les masques
+        # doivent etre decodes avant RandomAffine / resize).
+        - _target_: sam3.train.transforms.segmentation.DecodeRle
+
+        # ----------------------------------------------------------------
+        # [CHG-AUG] Flip VERTICAL (haut <-> bas) = flip de l'axe PROFONDEUR.
+        # Seul flip physiquement valide ici : la profondeur n'a pas
+        # d'orientation privilegiee. NE PAS utiliser RandomHorizontalFlip
+        # (inverserait l'ordre d'arrivee Casing -> TIE).
+        # /!\ Classe CUSTOM : depose vflip_api.py dans le dossier renvoye par
+        #     `os.path.dirname(sam3.train.transforms.__file__)`
+        #     (typiquement /content/sam3/sam3/train/transforms/).
+        # Doit venir APRES DecodeRle (le masque doit etre decode pour etre flippe).
+        # [FIX-NAN] A VERIFIER : cette classe doit flipper semantic_target en
+        # plus de image/segment, sous peine de desync -> Dice qui explose.
+        # ----------------------------------------------------------------
+        - _target_: sam3.train.transforms.vflip_api.RandomVerticalFlip
+          consistent_transform: False
+          p: 0.5
+
+        # ----------------------------------------------------------------
+        # [CHG-AUG] Augmentation PHOTOMETRIQUE : variation de gain de l'outil.
+        # Le bruit/gain ultrasonique varie entre puits -> on simule via
+        # brightness + contrast. saturation/hue=0 car les donnees sont
+        # grayscale (R=G=B), donc sans effet de toute facon.
+        # ----------------------------------------------------------------
+        - _target_: sam3.train.transforms.basic_for_api.ColorJitter
+          consistent_transform: False
+          brightness: 0.2
+          contrast: 0.2
+          saturation: 0.0
+          hue: 0.0
+
+        # ----------------------------------------------------------------
+        # [CHG-AUG] RandomAffine RETIRE volontairement.
+        # Verification du code source sam3-0.1.4 : RandomAffine applique bien
+        # l'affine a img.data ET a obj.segment (instances) avec les memes
+        # parametres, MAIS il ne touche JAMAIS query.semantic_target. Comme
+        # EchoCem est en segmentation SEMANTIQUE, si semantic_target est
+        # construit avant cet affine -> labels semantiques desynchronises de
+        # l'image (bug silencieux). On l'enleve pour eliminer tout risque.
+        # Le zoom/scale est deja couvert par RandomResizeAPI, et la variabilite
+        # de profondeur par RandomVerticalFlip -> tous deux coherents sur les
+        # DEUX champs de masque (segment + semantic_target).
+        # Si tu veux reintroduire RandomAffine plus tard : il faut garantir que
+        # InstanceToSemantic (construction de semantic_target) tourne APRES lui.
+        # ----------------------------------------------------------------
+
+        # ----------------------------------------------------------------
+        # [CHG-RESIZE] square:False => le ratio 160x272 est PRESERVE.
+        # Avec sizes=1008 et max_size=1008, le petit cote est resize et le
+        # grand cote est plafonne a 1008 : on obtient ~593x1008 (ratio intact),
+        # vs l'ancien 1008x1008 etire. La distorsion du TIE disparait.
+        # ----------------------------------------------------------------
+        - _target_: sam3.train.transforms.basic_for_api.RandomResizeAPI
+          sizes: ${scratch.resolution}
+          max_size: ${scratch.resolution}
+          square: false
+          consistent_transform: ${scratch.consistent_transform}
+
+        # PadToSizeAPI complete en carre 1008x1008 (padding, plus de stretch).
+        - _target_: sam3.train.transforms.basic_for_api.PadToSizeAPI
+          size: ${scratch.resolution}
+          consistent_transform: ${scratch.consistent_transform}
+
+        - _target_: sam3.train.transforms.basic_for_api.ToTensorAPI
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterEmptyTargets
+        - _target_: sam3.train.transforms.basic_for_api.NormalizeAPI
+          mean: ${scratch.train_norm_mean}
+          std: ${scratch.train_norm_std}
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterEmptyTargets
+    - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+      query_filter:
+        _target_: sam3.train.transforms.filter_query_transforms.FilterFindQueriesWithTooManyOut
+        max_num_objects: ${scratch.max_ann_per_img}
+
+  # ------------------------------------------------------------------------
+  # [CHG-RESIZE] VAL : meme geometrie que le train (aspect-preserve + pad).
+  # Aucune augmentation aleatoire ici. /!\ shared_core.py doit inverser
+  # cette geometrie (crop padding -> resize NEAREST vers natif).
+  # ------------------------------------------------------------------------
+  val_transforms:
+    - _target_: sam3.train.transforms.basic_for_api.ComposeAPI
+      transforms:
+        - _target_: sam3.train.transforms.basic_for_api.RandomResizeAPI
+          sizes: ${scratch.resolution}
+          max_size: ${scratch.resolution}
+          square: false
+          consistent_transform: False
+        - _target_: sam3.train.transforms.basic_for_api.PadToSizeAPI
+          size: ${scratch.resolution}
+          consistent_transform: False
+        - _target_: sam3.train.transforms.basic_for_api.ToTensorAPI
+        - _target_: sam3.train.transforms.basic_for_api.NormalizeAPI
+          mean: ${scratch.train_norm_mean}
+          std: ${scratch.train_norm_std}
+
+  loss:
+    _target_: sam3.train.loss.sam3_loss.Sam3LossWrapper
+    matcher: ${scratch.matcher}
+    o2m_weight: 2.0
+    o2m_matcher:
+      _target_: sam3.train.matcher.BinaryOneToManyMatcher
+      alpha: 0.3
+      threshold: 0.4
+      topk: 4
+    use_o2m_matcher_on_o2m_aux: false
+    loss_fns_find:
+      - _target_: sam3.train.loss.loss_fns.Boxes
+        weight_dict:
+          loss_bbox: 5.0
+          loss_giou: 2.0
+      - _target_: sam3.train.loss.loss_fns.IABCEMdetr
+        weak_loss: False
+        weight_dict:
+          loss_ce: 20.0
+          presence_loss: 20.0
+        pos_weight: 10.0
+        alpha: 0.25
+        gamma: 2
+        use_presence: True
+        pos_focal: false
+        pad_n_queries: 200
+        pad_scale_pos: 1.0
+      - _target_: sam3.train.loss.loss_fns.Masks
+        focal_alpha: 0.25
+        focal_gamma: 2.0
+        weight_dict:
+          loss_mask: 20.0
+          loss_dice: 5.0
+        compute_aux: false
+    loss_fn_semantic_seg:
+      _target_: sam3.train.loss.loss_fns.SemanticSegCriterion
+      presence_head: True
+      # [LEVIER mIoU] La regle "IoU=1 si X et Y vides" rend la PRESENCE
+      # decisive : un seul faux positif TIE sur un patch sans TIE fait passer
+      # l'IoU de cette image de 1 a 0. Pour pousser ce levier, teste en ablation
+      #   presence_loss: True  +  loss_semantic_presence: 4.0
+      # (ici laisse a False pour ne pas perturber la dynamique decoder/presence
+      #  deja en place cote detection ; a valider sur ta val).
+      presence_loss: False
+      focal: True
+      focal_alpha: 0.65   # [CHG-LOSS] 0.6 -> 0.65 : +poids aux pixels positifs rares (TIE)
+                          # [FIX-NAN] suspect secondaire si NaN persiste apres bfloat16 :
+                          # combine a gamma=2.0, risque de log(0) sur logits tres confiants.
+      focal_gamma: 2.0
+      downsample: False
+      weight_dict:
+        loss_semantic_seg: 20.0
+        loss_semantic_presence: 1.0
+        loss_semantic_dice: 30.0   # garde haut : pousse le rappel = bon pour l'IoU pixel
+    scale_by_find_batch_size: ${scratch.scale_by_find_batch_size}
+
+# ============================================================================
+# Scratch Configuration
+# ============================================================================
+scratch:
+  enable_segmentation: True
+  d_model: 256
+
+  pos_embed:
+    _target_: sam3.model.position_encoding.PositionEmbeddingSine
+    num_pos_feats: ${scratch.d_model}
+    normalize: true
+    scale: null
+    temperature: 10000
+
+  use_presence_eval: True
+  original_box_postprocessor:
+    _target_: sam3.eval.postprocessors.PostProcessImage
+    max_dets_per_img: -1
+    use_original_ids: true
+    use_original_sizes_box: true
+    use_presence: ${scratch.use_presence_eval}
+
+  matcher:
+    _target_: sam3.train.matcher.BinaryHungarianMatcherV2
+    focal: true
+    cost_class: 2.0
+    cost_bbox: 5.0
+    cost_giou: 2.0
+    alpha: 0.25
+    gamma: 2
+    stable: True   # FIX 1 : stable=True evite les NaN dans la matrice de cout
+
+  scale_by_find_batch_size: True
+  resolution: 1008
+  consistent_transform: False
+  max_ann_per_img: 200
+
+  train_norm_mean: [0.5, 0.5, 0.5]
+  train_norm_std: [0.5, 0.5, 0.5]
+  val_norm_mean: [0.5, 0.5, 0.5]
+  val_norm_std: [0.5, 0.5, 0.5]
+
+  num_train_workers: 2
+  num_val_workers: 2
+  max_data_epochs: 20
+  target_epoch_size: 1500
+  hybrid_repeats: 1
+  context_length: 2
+  gather_pred_via_filesys: false
+
+  # FIX 2 : lr divise par 5 pour stabiliser l'entrainement sur petit dataset
+  lr_scale: 0.9
+  lr_transformer: ${times:8e-4,${scratch.lr_scale}}       # 1.6e-4
+  lr_vision_backbone: ${times:2.5e-4,${scratch.lr_scale}} # 5e-5
+  lr_language_backbone: ${times:5e-5,${scratch.lr_scale}} # 1e-5
+  lrd_vision_backbone: 0.9
+  wd: 0.05
+  scheduler_timescale: 20
+  scheduler_warmup: 20
+  scheduler_cooldown: 20
+
+  val_batch_size: 2
+  train_batch_size: 2
+  gradient_accumulation_steps: 1
+
+  collate_fn_val:
+    _target_: sam3.train.data.collator.collate_fn_api
+    _partial_: true
+    repeats: ${scratch.hybrid_repeats}
+    dict_key: roboflow100
+    with_seg_masks: ${scratch.enable_segmentation}
+
+  collate_fn:
+    _target_: sam3.train.data.collator.collate_fn_api
+    _partial_: true
+    repeats: ${scratch.hybrid_repeats}
+    dict_key: all
+    with_seg_masks: ${scratch.enable_segmentation}
+
+# ============================================================================
+# Trainer Configuration
+# ============================================================================
+trainer:
+  _target_: sam3.train.trainer.Trainer
+  skip_saving_ckpts: false
+  empty_gpu_mem_cache_after_eval: True
+  skip_first_val: False
+  max_epochs: 60
+  accelerator: cuda
+  seed_value: 123
+  val_epoch_freq: 1
+  mode: train
+  gradient_accumulation_steps: ${scratch.gradient_accumulation_steps}
+
+  distributed:
+    backend: nccl
+    find_unused_parameters: True
+    gradient_as_bucket_view: True
+
+  loss:
+    all: ${roboflow_train.loss}
+    default:
+      _target_: sam3.train.loss.sam3_loss.DummyLoss
+
+  data:
+    train:
+      _target_: sam3.train.data.torch_dataset.TorchDataset
+      dataset:
+        _target_: sam3.train.data.sam3_image_dataset.Sam3ImageDataset
+        limit_ids: ${roboflow_train.num_images}
+        transforms: ${roboflow_train.train_transforms}
+        load_segmentation: ${scratch.enable_segmentation}
+        max_ann_per_img: 500000
+        multiplier: 1
+        max_train_queries: 50000
+        max_val_queries: 50000
+        training: true
+        use_caching: False
+        img_folder: /content/sam3/coco_dataset/train2024
+        ann_file: /content/sam3/coco_dataset/annotations/coco_train.json
+      shuffle: True
+      batch_size: ${scratch.train_batch_size}
+      num_workers: ${scratch.num_train_workers}
+      pin_memory: True
+      drop_last: True
+      collate_fn: ${scratch.collate_fn}
+
+    roboflow100:
+      _target_: sam3.train.data.torch_dataset.TorchDataset
+      dataset:
+        _target_: sam3.train.data.sam3_image_dataset.Sam3ImageDataset
+        load_segmentation: ${scratch.enable_segmentation}
+        coco_json_loader:
+          _target_: sam3.train.data.coco_json_loaders.COCO_FROM_JSON
+          include_negatives: true
+          category_chunk_size: 2
+          _partial_: true
+        img_folder: /content/sam3/coco_dataset/val2024
+        ann_file: /content/sam3/coco_dataset/annotations/coco_val.json
+        transforms: ${roboflow_train.val_transforms}
+        max_ann_per_img: 100000
+        multiplier: 1
+        training: false
+      shuffle: False
+      batch_size: ${scratch.val_batch_size}
+      num_workers: ${scratch.num_val_workers}
+      pin_memory: True
+      drop_last: False
+      collate_fn: ${scratch.collate_fn_val}
+
+  model:
+    _target_: sam3.model_builder.build_sam3_image_model
+    bpe_path: ${paths.bpe_path}
+    device: cpus
+    eval_mode: false
+    enable_segmentation: ${scratch.enable_segmentation}
+    checkpoint_path: null
+    load_from_HF: true
+
+  meters:
+    val:
+      roboflow100:
+        detection:
+          _target_: sam3.eval.coco_writer.PredictionDumper
+          iou_type: "bbox"
+          dump_dir: ${launcher.experiment_log_dir}/dumps/${roboflow_train.supercategory}
+          merge_predictions: True
+          postprocessor: ${scratch.original_box_postprocessor}
+          gather_pred_via_filesys: ${scratch.gather_pred_via_filesys}
+          maxdets: 100
+          pred_file_evaluators:
+            - _target_: sam3.eval.coco_eval_offline.CocoEvaluatorOfflineWithPredFileEvaluators
+              gt_path: /content/sam3/coco_dataset/annotations/coco_val.json
+              tide: False
+              iou_type: "bbox"
+
+  optim:
+    amp:
+      enabled: True
+      # [FIX-NAN] float16 -> bfloat16 : le float16 a une plage dynamique
+      # etroite (~65504 max) et peut overflow silencieusement DANS LE FORWARD,
+      # avant meme que le GradScaler ait une chance d'intervenir. C'est
+      # coherent avec le crash observe (NaN remonte depuis le calcul de loss).
+      # bfloat16 a la meme plage dynamique que float32 -> elimine cette classe
+      # de NaN. Legere perte de precision en echange, negligeable ici.
+      amp_dtype: bfloat16
+
+    optimizer:
+      _target_: torch.optim.AdamW
+
+    gradient_clip:
+      _target_: sam3.train.optim.optimizer.GradientClipper
+      # [FIX-NAN] 0.3 -> 0.1 : resserre le clipping pour amortir les pics de
+      # gradient observes juste avant le crash (train_all_loss oscillant
+      # 37 <-> 69 d'un batch a l'autre, alors que la moyenne glissante etait
+      # ~41-42). Mesure de securite complementaire au passage en bfloat16.
+      max_norm: 0.1
+      norm_type: 2
+
+    param_group_modifiers:
+      - _target_: sam3.train.optim.optimizer.layer_decay_param_modifier
+        _partial_: True
+        layer_decay_value: ${scratch.lrd_vision_backbone}
+        apply_to: 'backbone.vision_backbone.trunk'
+        overrides:
+          - pattern: '*pos_embed*'
+            value: 1.0
+
+    options:
+      lr:
+        - scheduler:
+            _target_: sam3.train.optim.schedulers.InverseSquareRootParamScheduler
+            base_lr: ${scratch.lr_transformer}
+            timescale: ${scratch.scheduler_timescale}
+            warmup_steps: ${scratch.scheduler_warmup}
+            cooldown_steps: ${scratch.scheduler_cooldown}
+        - scheduler:
+            _target_: sam3.train.optim.schedulers.InverseSquareRootParamScheduler
+            base_lr: ${scratch.lr_vision_backbone}
+            timescale: ${scratch.scheduler_timescale}
+            warmup_steps: ${scratch.scheduler_warmup}
+            cooldown_steps: ${scratch.scheduler_cooldown}
+          param_names:
+            - 'backbone.vision_backbone.*'
+        - scheduler:
+            _target_: sam3.train.optim.schedulers.InverseSquareRootParamScheduler
+            base_lr: ${scratch.lr_language_backbone}
+            timescale: ${scratch.scheduler_timescale}
+            warmup_steps: ${scratch.scheduler_warmup}
+            cooldown_steps: ${scratch.scheduler_cooldown}
+          param_names:
+            - 'backbone.language_backbone.*'
+
+      weight_decay:
+        - scheduler:
+            _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+            value: ${scratch.wd}
+        - scheduler:
+            _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+            value: 0.0
+          param_names:
+            - '*bias*'
+          module_cls_names: ['torch.nn.LayerNorm']
+
+  checkpoint:
+    save_dir: ${launcher.experiment_log_dir}/checkpoints
+    save_freq: 1   # FIX 5
+
+  logging:
+    tensorboard_writer:
+      _target_: sam3.train.utils.logger.make_tensorboard_logger
+      log_dir: ${launcher.experiment_log_dir}/tensorboard
+      flush_secs: 120
+      should_log: True
+    wandb_writer: null
+    log_dir: ${launcher.experiment_log_dir}/logs/${roboflow_train.supercategory}
+    log_freq: 20
+
+# ============================================================================
+# Submitit Configuration
+# ============================================================================
+submitit:
+  account: null
+  partition: null
+  qos: null
+  timeout_hour: 72
+  use_cluster: False
+  cpus_per_task: 10
+  port_range: [10000, 65000]
+  constraint: null
+  job_array:
+    num_tasks: 1
+    task_index: 0
